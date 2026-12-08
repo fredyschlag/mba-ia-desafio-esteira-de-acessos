@@ -1,14 +1,27 @@
-"""Workflow ADK da admissão (onda 1: só nós de código, sem chamada ao modelo).
+"""Workflow ADK da esteira de acessos.
 
 Grafo:
 
-    START -> extrair_pedido -> aplicar_politica
+    START -> carregar_catalogo -> preparar_extracao -> extrator_pedido (LlmAgent)
+          -> conferir_pedido --rota--> perguntar_rh -> preparar_extracao   (laço)
+                             --rota--> registrar_desligamento               (TODO onda 3)
+                             --rota--> aplicar_politica
     aplicar_politica -> (provisionar_email, provisionar_github,
                          provisionar_chat, provisionar_nuvem,
                          aprovacao_gestor)                       # fan-out
     aprovacao_gestor -> criar_sensiveis
     (provisionar_email, provisionar_github, provisionar_chat,
      provisionar_nuvem, criar_sensiveis) -> juncao -> concluir   # JoinNode
+
+O modelo só aparece em `extrator_pedido`. Tudo que decide (conferência no
+diretório pelo MCP, rota, política, chamadas aos sistemas) é código.
+
+Perguntas ao RH: laço no grafo. `conferir_pedido` escolhe a rota
+"perguntar" enquanto faltar dado ou algum dado não existir no diretório;
+`perguntar_rh` pausa com RequestInput (id novo a cada rodada), guarda a
+resposta no estado da sessão e volta para `preparar_extracao`, que remonta a
+entrada do agente com o texto original e todas as respostas. Nada é criado
+antes de a rota sair de "perguntar".
 
 `aprovacao_gestor` pausa só o próprio ramo com `RequestInput`; os quatro ramos
 irmãos seguem até o fim e o `JoinNode` só dispara quando os cinco
@@ -18,6 +31,7 @@ predecessores concluíram, isto é, depois da resposta do gestor.
 import asyncio
 import json
 import logging
+import unicodedata
 from collections.abc import AsyncGenerator, Awaitable
 from typing import Any
 
@@ -26,26 +40,31 @@ from google.adk.events import RequestInput
 from google.adk.workflow import START, JoinNode, Workflow, node
 from google.genai import types
 
-from esteira import registro, sistemas
-from esteira.config import NOME_APP
+from esteira import diretorio, registro, sistemas
+from esteira.config import MODELO_ATIVO, NOME_APP
+from esteira.extrator import CHAVE_CATALOGO, criar_agente_extrator, montar_entrada
 from esteira.politica import calcular_acessos, calcular_email, listar_sensiveis, separar_sensiveis
 
 logger = logging.getLogger(__name__)
 
-CAMPOS_PEDIDO = ("tipo", "pessoa", "time", "cargo", "nivel")
+# Estado da sessão (persistido nos eventos do ADK, sobrevive ao reinício).
+CHAVE_TEXTO = "texto_pedido"
+CHAVE_PERGUNTAS = "perguntas_respostas"
+CHAVE_RODADA = "rodada_extracao"
 
-# TODO(onda 2): o gestor vem do diretório pelo MCP (`consultar_time`). Este mapa
-# é provisório e existe só para a onda 1 não depender do servidor MCP.
-GESTORES_PROVISORIOS = {
-    "pagamentos": {"nome": "Helena Braga", "email": "helena.braga@nimbus.dev"},
-    "risco": {"nome": "Otávio Lins", "email": "otavio.lins@nimbus.dev"},
-    "plataforma": {"nome": "Sofia Arantes", "email": "sofia.arantes@nimbus.dev"},
-    "dados": {"nome": "Caio Ferraz", "email": "caio.ferraz@nimbus.dev"},
-}
+ROTA_PERGUNTAR = "perguntar"
+ROTA_ADMISSAO = "admissao"
+ROTA_DESLIGAMENTO = "desligamento"
+
+NOMES_CAMPOS = {"tipo": "o tipo do pedido", "pessoa": "o nome completo", "time": "o time", "cargo": "o cargo", "nivel": "o nível"}
 
 
 def id_pendencia_aprovacao(pedido_id: str) -> str:
     return f"aprovacao-{pedido_id}"
+
+
+def id_pendencia_dado(pedido_id: str, rodada: int) -> str:
+    return f"dado-{pedido_id}-{rodada}"
 
 
 def _texto_da_mensagem(node_input: Any) -> str:
@@ -53,7 +72,12 @@ def _texto_da_mensagem(node_input: Any) -> str:
         return "".join(p.text or "" for p in node_input.parts or [])
     if isinstance(node_input, str):
         return node_input
-    raise ValueError(f"entrada inesperada para a extração: {type(node_input).__name__}")
+    raise ValueError(f"entrada inesperada para o pedido: {type(node_input).__name__}")
+
+
+def _normalizar(texto: str) -> str:
+    decomposto = unicodedata.normalize("NFKD", texto.strip().casefold())
+    return "".join(c for c in decomposto if not unicodedata.combining(c)).replace(" ", "-")
 
 
 async def _executar_todas(chamadas: list[Awaitable[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -65,26 +89,182 @@ async def _executar_todas(chamadas: list[Awaitable[dict[str, Any]]]) -> list[dic
     return list(resultados)
 
 
-# --- Nós -------------------------------------------------------------------
+# --- Entrada, extração e conferência ----------------------------------------
 
 
-@node(name="extrair_pedido")
-async def extrair_pedido(ctx, node_input: Any) -> dict[str, Any]:
-    # TODO(onda 2): trocar este parse por um agente com output_schema que lê o
-    # texto livre do RH e confere time/cargo/nível no diretório pelo MCP. Na
-    # onda 1 o campo "texto" já traz um JSON com os cinco campos.
+@node(name="carregar_catalogo")
+async def carregar_catalogo(ctx, node_input: Any) -> dict[str, Any]:
+    """Guarda o texto do RH e as listas do diretório (pelo MCP) para a instrução do agente."""
     pedido_id = ctx.session.id
-    bruto = json.loads(_texto_da_mensagem(node_input))
-    faltando = [c for c in CAMPOS_PEDIDO if not bruto.get(c)]
+    texto = _texto_da_mensagem(node_input)
+    times = await diretorio.listar_times()
+    cargos = await diretorio.listar_cargos()
+    catalogo = {
+        "times": [{"id": t["id"], "nome": t["nome"]} for t in times],
+        "cargos": cargos["cargos"],
+        "niveis": cargos["niveis"],
+    }
+    ctx.state[CHAVE_TEXTO] = texto
+    ctx.state[CHAVE_PERGUNTAS] = []
+    ctx.state[CHAVE_RODADA] = 0
+    ctx.state[CHAVE_CATALOGO] = catalogo
+    registro.registrar(pedido_id, "catalogo_diretorio", {"fonte": "mcp:listar_times,listar_cargos", **catalogo})
+    return {"pedido_id": pedido_id}
+
+
+@node(name="preparar_extracao")
+async def preparar_extracao(ctx, node_input: Any) -> str:
+    """Monta a entrada do agente: texto original + perguntas e respostas do RH."""
+    rodada = int(ctx.state.get(CHAVE_RODADA, 0)) + 1
+    ctx.state[CHAVE_RODADA] = rodada
+    return montar_entrada(ctx.state[CHAVE_TEXTO], list(ctx.state.get(CHAVE_PERGUNTAS, [])))
+
+
+extrator_pedido = criar_agente_extrator()
+
+
+async def _conferir_cargo_nivel(cargo: str | None, nivel: str | None) -> tuple[str | None, str | None, list[dict[str, str]]]:
+    dados = await diretorio.listar_cargos()
+    problemas: list[dict[str, str]] = []
+    cargo_id = None
+    if not cargo:
+        problemas.append({"campo": "cargo", "motivo": "faltando"})
+    else:
+        procurado = _normalizar(cargo)
+        cargo_id = next(
+            (c["id"] for c in dados["cargos"] if procurado in (_normalizar(c["id"]), _normalizar(c["nome"]))),
+            None,
+        )
+        if cargo_id is None:
+            problemas.append({"campo": "cargo", "motivo": "inexistente", "valor": cargo})
+    nivel_id = None
+    if not nivel:
+        problemas.append({"campo": "nivel", "motivo": "faltando"})
+    else:
+        nivel_id = next((n for n in dados["niveis"] if _normalizar(n) == _normalizar(nivel)), None)
+        if nivel_id is None:
+            problemas.append({"campo": "nivel", "motivo": "inexistente", "valor": nivel})
+    return cargo_id, nivel_id, problemas
+
+
+def _mensagem_pergunta(pessoa: str | None, problemas: list[dict[str, str]]) -> str:
+    """Uma pergunta ao RH citando o dado e a pessoa, ex.: "Qual é o time do Rodrigo Salles?"."""
+    quem = pessoa or "a pessoa do pedido"
+    frases = []
+    faltando = []
+    for p in problemas:
+        campo = p["campo"]
+        if campo == "pessoa":
+            frases.append("Qual é o nome completo da pessoa do pedido?" if p["motivo"] == "faltando"
+                          else f"Não encontrei {p['valor']} no diretório da Nimbus. Qual é o nome completo ou o e-mail da pessoa?")
+        elif campo == "tipo":
+            frases.append(f"O pedido de {quem} é de admissão ou de desligamento?")
+        elif p["motivo"] == "inexistente":
+            nome = {"time": "O time", "cargo": "O cargo", "nivel": "O nível"}[campo]
+            frases.append(f"{nome} {p['valor']} não existe no diretório da Nimbus. Qual é {NOMES_CAMPOS[campo]} de {quem}?")
+        else:
+            faltando.append(NOMES_CAMPOS[campo])
     if faltando:
-        raise ValueError(f"pedido sem os campos: {', '.join(faltando)}")
-    pedido = {c: bruto[c] for c in CAMPOS_PEDIDO}
-    if pedido["tipo"] != "admissao":
-        raise ValueError(f"tipo não suportado na onda 1: {pedido['tipo']}")
-    email = calcular_email(pedido["pessoa"])
-    registro.salvar_pedido_estruturado(pedido_id, pedido)
-    registro.registrar(pedido_id, "pedido_estruturado", {"pedido": pedido, "email": email, "origem": "parse_json_provisorio"})
-    return {"pedido_id": pedido_id, "pedido": pedido, "email": email}
+        lista = faltando[0] if len(faltando) == 1 else ", ".join(faltando[:-1]) + " e " + faltando[-1]
+        frases.append(f"Qual é {lista} de {quem}?")
+    return " ".join(frases)
+
+
+@node(name="conferir_pedido")
+async def conferir_pedido(ctx, node_input: Any) -> dict[str, Any]:
+    """Confere por código, no diretório pelo MCP, o que o agente extraiu e escolhe a rota."""
+    pedido_id = ctx.session.id
+    extraido = dict(node_input or {})
+    rodada = int(ctx.state.get(CHAVE_RODADA, 1))
+    registro.registrar(pedido_id, "pedido_extraido", {"rodada": rodada, "modelo": MODELO_ATIVO, "extraido": extraido})
+
+    tipo, pessoa = extraido.get("tipo"), extraido.get("pessoa")
+    problemas: list[dict[str, str]] = []
+    if tipo not in (ROTA_ADMISSAO, ROTA_DESLIGAMENTO):
+        problemas.append({"campo": "tipo", "motivo": "faltando"})
+    if not pessoa:
+        problemas.append({"campo": "pessoa", "motivo": "faltando"})
+
+    conferido: dict[str, Any] | None = None
+    extras: dict[str, Any] = {}
+    if tipo == ROTA_ADMISSAO:
+        time = None
+        if not extraido.get("time"):
+            problemas.append({"campo": "time", "motivo": "faltando"})
+        else:
+            time = await diretorio.consultar_time(extraido["time"])
+            if time is None:
+                problemas.append({"campo": "time", "motivo": "inexistente", "valor": extraido["time"]})
+        cargo_id, nivel_id, prob_cargo = await _conferir_cargo_nivel(extraido.get("cargo"), extraido.get("nivel"))
+        problemas += prob_cargo
+        if pessoa and not problemas:
+            try:
+                extras["email"] = calcular_email(pessoa)
+            except ValueError:
+                problemas.append({"campo": "pessoa", "motivo": "faltando"})
+        if not problemas:
+            conferido = {"tipo": tipo, "pessoa": pessoa, "time": time["id"], "cargo": cargo_id, "nivel": nivel_id}
+            extras["gestor"] = time["gestor"]
+    elif tipo == ROTA_DESLIGAMENTO and pessoa:
+        colaborador = await diretorio.consultar_colaborador(pessoa)
+        if colaborador is None or colaborador.get("situacao") != "ativo":
+            problemas.append({"campo": "pessoa", "motivo": "inexistente", "valor": pessoa})
+        else:
+            conferido = {"tipo": tipo, "pessoa": colaborador["nome"], "time": colaborador["time"],
+                         "cargo": colaborador["cargo"], "nivel": colaborador["nivel"]}
+            extras["email"] = colaborador["email"]
+
+    if problemas:
+        perguntas = list(ctx.state.get(CHAVE_PERGUNTAS, []))
+        interrupt_id = id_pendencia_dado(pedido_id, len(perguntas) + 1)
+        mensagem = _mensagem_pergunta(pessoa, problemas)
+        registro.registrar(pedido_id, "conferencia_incompleta", {"rodada": rodada, "problemas": problemas})
+        ctx.route = ROTA_PERGUNTAR
+        return {"pedido_id": pedido_id, "interrupt_id": interrupt_id, "mensagem": mensagem,
+                "problemas": problemas, "pessoa": pessoa}
+
+    registro.salvar_pedido_estruturado(pedido_id, conferido)
+    registro.registrar(pedido_id, "pedido_conferido", {"pedido": conferido, **extras, "fonte": "mcp"})
+    ctx.route = tipo
+    return {"pedido_id": pedido_id, "pedido": conferido, **extras}
+
+
+@node(name="perguntar_rh", rerun_on_resume=True)
+async def perguntar_rh(ctx, node_input: dict[str, Any]) -> AsyncGenerator[Any, None]:
+    """Pausa com RequestInput (dado_faltante); na retomada guarda a resposta e volta ao laço."""
+    pedido_id, interrupt_id, mensagem = node_input["pedido_id"], node_input["interrupt_id"], node_input["mensagem"]
+    resposta = ctx.resume_inputs.get(interrupt_id)
+    if resposta is None:
+        campos = [p["campo"] for p in node_input["problemas"]]
+        registro.registrar(pedido_id, "pergunta_rh", {"id": interrupt_id, "mensagem": mensagem, "campos": campos})
+        yield RequestInput(
+            interrupt_id=interrupt_id,
+            message=mensagem,
+            payload={"tipo": "dado_faltante", "campos": campos, "pessoa": node_input.get("pessoa")},
+            response_schema={"type": "object", "properties": {"texto": {"type": "string"}}, "required": ["texto"]},
+        )
+        return
+    if isinstance(resposta, dict) and set(resposta) == {"result"}:
+        resposta = resposta["result"]
+    texto = resposta.get("texto") if isinstance(resposta, dict) else str(resposta)
+    ctx.state[CHAVE_PERGUNTAS] = list(ctx.state.get(CHAVE_PERGUNTAS, [])) + [{"pergunta": mensagem, "resposta": texto}]
+    registro.registrar(pedido_id, "resposta_rh", {"id": interrupt_id, "pergunta": mensagem, "resposta": texto})
+    yield {"pedido_id": pedido_id, "respondida": interrupt_id}
+
+
+@node(name="registrar_desligamento")
+async def registrar_desligamento(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
+    # TODO(onda 3): revogar os acessos nos quatro sistemas (inclusive os
+    # sensíveis), com retentativa até concluir e sem tocar em outra pessoa.
+    registro.registrar(
+        node_input["pedido_id"],
+        "desligamento_provisorio",
+        {"pedido": node_input["pedido"], "email": node_input["email"], "observacao": "revogação fica para a onda 3"},
+    )
+    return {"concluido": True, "revogados": []}
+
+
+# --- Admissão: política e provisionamento (onda 1) ---------------------------
 
 
 @node(name="aplicar_politica")
@@ -92,13 +272,12 @@ async def aplicar_politica(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
     pedido = node_input["pedido"]
     acessos = calcular_acessos(pedido["time"], pedido["nivel"])
     comuns, sensiveis = separar_sensiveis(acessos)
-    gestor = GESTORES_PROVISORIOS.get(pedido["time"])
     registro.registrar(
         node_input["pedido_id"],
         "acessos_calculados",
         {"acessos": acessos, "nao_sensiveis": comuns, "sensiveis": sensiveis},
     )
-    return {**node_input, "comuns": comuns, "sensiveis": sensiveis, "gestor": gestor}
+    return {**node_input, "comuns": comuns, "sensiveis": sensiveis}
 
 
 @node(name="provisionar_email")
@@ -206,12 +385,20 @@ async def concluir(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
 
 juncao = JoinNode(name="juncao")
 
-esteira_admissao = Workflow(
-    name="esteira_admissao",
+esteira_acessos = Workflow(
+    name="esteira_acessos",
     edges=[
+        (START, carregar_catalogo, preparar_extracao, extrator_pedido, conferir_pedido),
         (
-            START,
-            extrair_pedido,
+            conferir_pedido,
+            {
+                ROTA_PERGUNTAR: perguntar_rh,
+                ROTA_ADMISSAO: aplicar_politica,
+                ROTA_DESLIGAMENTO: registrar_desligamento,
+            },
+        ),
+        (perguntar_rh, preparar_extracao),
+        (
             aplicar_politica,
             (provisionar_email, provisionar_github, provisionar_chat, provisionar_nuvem, aprovacao_gestor),
         ),
@@ -226,6 +413,6 @@ esteira_admissao = Workflow(
 
 app = App(
     name=NOME_APP,
-    root_agent=esteira_admissao,
+    root_agent=esteira_acessos,
     resumability_config=ResumabilityConfig(is_resumable=True),
 )

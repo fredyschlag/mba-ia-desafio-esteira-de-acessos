@@ -58,6 +58,8 @@ class Pendencia:
         if tipo == "aprovacao":
             corpo["gestor"] = self.payload.get("gestor")
             corpo["sensiveis"] = self.payload.get("sensiveis", [])
+        elif tipo == "dado_faltante":
+            corpo["campos"] = self.payload.get("campos", [])
         return corpo
 
 
@@ -135,8 +137,14 @@ class Esteira:
             pendencia = await self.pendencia_aberta(pedido_id)
             if pendencia is None or pendencia.id != pendencia_id:
                 raise PendenciaInvalida(pendencia_id)
-            if pendencia.payload.get("tipo") == "aprovacao" and not isinstance(resposta.get("aprovado"), bool):
+            tipo = pendencia.payload.get("tipo")
+            if tipo == "aprovacao" and not isinstance(resposta.get("aprovado"), bool):
                 raise RespostaInvalida('a resposta de aprovação é {"aprovado": true} ou {"aprovado": false}')
+            if tipo == "dado_faltante":
+                texto = resposta.get("texto")
+                if not isinstance(texto, str) or not texto.strip():
+                    raise RespostaInvalida('a resposta de dado faltante é {"texto": "..."}')
+                resposta = {"texto": texto.strip()}
             registro.registrar(
                 pedido_id,
                 "resposta_recebida",
