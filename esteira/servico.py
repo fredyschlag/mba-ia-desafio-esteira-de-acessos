@@ -166,6 +166,15 @@ class Esteira:
         return await self.consultar(pedido_id)
 
     async def _executar(self, pedido_id: str, mensagem: types.Content, invocation_id: str | None = None) -> None:
+        """Roda o workflow e decide a situação pelo que ficou persistido.
+
+        Um evento de erro NÃO encerra o pedido: o NodeRunner do ADK emite um
+        evento de erro a cada tentativa que falha e depois repete o nó pelo
+        RetryConfig (google/adk/workflow/_node_runner.py:212-230), então o erro
+        pode ter sido superado. Cada um fica na trilha (`erro_no`); o pedido
+        só é `concluido` se o nó final do ramo rodou, e `falhou` se o
+        workflow terminou sem concluir e sem pendência.
+        """
         erro: str | None = None
         try:
             async for evento in self.runner.run_async(
@@ -176,18 +185,27 @@ class Esteira:
             ):
                 if evento.error_code or evento.error_message:
                     erro = f"{evento.error_code}: {evento.error_message}"
+                    registro.registrar(
+                        pedido_id,
+                        "erro_no",
+                        {"autor": evento.author, "codigo": evento.error_code, "mensagem": (evento.error_message or "")[:500]},
+                    )
         except Exception as exc:  # o pedido falha, a API não
             logger.exception("pedido %s falhou", pedido_id)
             erro = f"{type(exc).__name__}: {exc}"
-
-        if erro:
             registro.atualizar_situacao(pedido_id, "falhou", erro)
             registro.registrar(pedido_id, "pedido_falhou", {"erro": erro})
             return
+
         pendencia = await self.pendencia_aberta(pedido_id)
         if pendencia is not None:
             registro.atualizar_situacao(pedido_id, "aguardando_resposta")
             registro.registrar(pedido_id, "aguardando_resposta", {"pendencia_id": pendencia.id, "invocation_id": pendencia.invocation_id})
             return
-        registro.atualizar_situacao(pedido_id, "concluido")
-        registro.registrar(pedido_id, "pedido_concluido", {"acessos": registro.acessos(pedido_id)})
+        if registro.fluxo_concluido(pedido_id):
+            registro.atualizar_situacao(pedido_id, "concluido")
+            registro.registrar(pedido_id, "pedido_concluido", {"acessos": registro.acessos(pedido_id)})
+            return
+        erro = erro or "o workflow terminou sem concluir"
+        registro.atualizar_situacao(pedido_id, "falhou", erro)
+        registro.registrar(pedido_id, "pedido_falhou", {"erro": erro})

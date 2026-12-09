@@ -4,14 +4,22 @@ Grafo:
 
     START -> carregar_catalogo -> preparar_extracao -> extrator_pedido (LlmAgent)
           -> conferir_pedido --rota--> perguntar_rh -> preparar_extracao   (laço)
-                             --rota--> registrar_desligamento               (TODO onda 3)
-                             --rota--> aplicar_politica
+                             --rota--> aplicar_politica                     (admissão)
+                             --rota--> preparar_revogacao                   (desligamento)
+
+    Admissão:
     aplicar_politica -> (provisionar_email, provisionar_github,
                          provisionar_chat, provisionar_nuvem,
                          aprovacao_gestor)                       # fan-out
     aprovacao_gestor -> criar_sensiveis
     (provisionar_email, provisionar_github, provisionar_chat,
      provisionar_nuvem, criar_sensiveis) -> juncao -> concluir   # JoinNode
+
+    Desligamento (sem aprovação, inclusive os sensíveis):
+    preparar_revogacao -> (revogar_email, revogar_github,
+                           revogar_chat, revogar_nuvem)          # fan-out
+    (revogar_email, revogar_github, revogar_chat, revogar_nuvem)
+        -> juncao_desligamento -> concluir_desligamento          # JoinNode
 
 O modelo só aparece em `extrator_pedido`. Tudo que decide (conferência no
 diretório pelo MCP, rota, política, chamadas aos sistemas) é código.
@@ -26,9 +34,16 @@ antes de a rota sair de "perguntar".
 `aprovacao_gestor` pausa só o próprio ramo com `RequestInput`; os quatro ramos
 irmãos seguem até o fim e o `JoinNode` só dispara quando os cinco
 predecessores concluíram, isto é, depois da resposta do gestor.
+
+Retentativa (garantias 3 e 5): cada nó que escreve num sistema tem
+`RETENTATIVA_NO`, e as chamadas dentro dele têm o laço próprio de
+`esteira.sistemas`. Uma falha transitória é absorvida dentro do nó; só um nó
+que falhou de vez faria o ADK cancelar os ramos irmãos
+(google/adk/workflow/_workflow.py:387-400 e 1019-1040), e o RetryConfig roda
+dentro do NodeRunner antes de o workflow saber da falha
+(google/adk/workflow/_node_runner.py:161-230).
 """
 
-import asyncio
 import json
 import logging
 import unicodedata
@@ -37,13 +52,19 @@ from typing import Any
 
 from google.adk.apps import App, ResumabilityConfig
 from google.adk.events import RequestInput
-from google.adk.workflow import START, JoinNode, Workflow, node
+from google.adk.workflow import START, JoinNode, RetryConfig, Workflow, node
 from google.genai import types
 
 from esteira import diretorio, registro, sistemas
-from esteira.config import MODELO_ATIVO, NOME_APP
+from esteira.config import ESPERA_NO_SISTEMA_S, MODELO_ATIVO, NOME_APP, TENTATIVAS_NO_SISTEMA
 from esteira.extrator import CHAVE_CATALOGO, criar_agente_extrator, montar_entrada
-from esteira.politica import calcular_acessos, calcular_email, listar_sensiveis, separar_sensiveis
+from esteira.politica import (
+    calcular_acessos,
+    calcular_email,
+    listar_sensiveis,
+    recursos_para_revogacao,
+    separar_sensiveis,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,13 +101,18 @@ def _normalizar(texto: str) -> str:
     return "".join(c for c in decomposto if not unicodedata.combining(c)).replace(" ", "-")
 
 
-async def _executar_todas(chamadas: list[Awaitable[dict[str, Any]]]) -> list[dict[str, Any]]:
-    """Roda as chamadas de um sistema em paralelo e só falha depois que todas voltaram."""
-    resultados = await asyncio.gather(*chamadas, return_exceptions=True)
-    erros = [r for r in resultados if isinstance(r, BaseException)]
-    if erros:
-        raise erros[0]
-    return list(resultados)
+# Camada 2 da retentativa: se o laço por chamada de `esteira.sistemas` esgotar,
+# o nó roda de novo inteiro. Só para `SistemaIndisponivel`: falha permanente
+# (4xx inesperado) não é repetida. O corpo de todo nó com este RetryConfig é
+# idempotente como um todo (veja a docstring de esteira/sistemas.py).
+RETENTATIVA_NO = RetryConfig(
+    max_attempts=TENTATIVAS_NO_SISTEMA,
+    initial_delay=ESPERA_NO_SISTEMA_S,
+    backoff_factor=2.0,
+    max_delay=4 * ESPERA_NO_SISTEMA_S,
+    jitter=0.2,
+    exceptions=["SistemaIndisponivel"],
+)
 
 
 # --- Entrada, extração e conferência ----------------------------------------
@@ -252,19 +278,53 @@ async def perguntar_rh(ctx, node_input: dict[str, Any]) -> AsyncGenerator[Any, N
     yield {"pedido_id": pedido_id, "respondida": interrupt_id}
 
 
-@node(name="registrar_desligamento")
-async def registrar_desligamento(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
-    # TODO(onda 3): revogar os acessos nos quatro sistemas (inclusive os
-    # sensíveis), com retentativa até concluir e sem tocar em outra pessoa.
+# --- Desligamento: revogação nos quatro sistemas em paralelo -----------------
+
+
+@node(name="preparar_revogacao")
+async def preparar_revogacao(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
+    """Lista, da política, todos os times e canais que podem ter a pessoa (garantia 5)."""
+    recursos = recursos_para_revogacao()
     registro.registrar(
         node_input["pedido_id"],
-        "desligamento_provisorio",
-        {"pedido": node_input["pedido"], "email": node_input["email"], "observacao": "revogação fica para a onda 3"},
+        "revogacao_planejada",
+        {"email": node_input["email"], **recursos, "papeis_nuvem": "todas as atribuições do e-mail (GET /nuvem/papeis)"},
     )
-    return {"concluido": True, "revogados": []}
+    return {**node_input, **recursos}
 
 
-# --- Admissão: política e provisionamento (onda 1) ---------------------------
+@node(name="revogar_email", retry_config=RETENTATIVA_NO)
+async def revogar_email(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
+    resultados = await sistemas.revogar_email(node_input["pedido_id"], node_input["email"])
+    return {"sistema": "email", "resultados": resultados}
+
+
+@node(name="revogar_github", retry_config=RETENTATIVA_NO)
+async def revogar_github(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
+    resultados = await sistemas.revogar_github(node_input["pedido_id"], node_input["times_github"], node_input["email"])
+    return {"sistema": "github", "resultados": resultados}
+
+
+@node(name="revogar_chat", retry_config=RETENTATIVA_NO)
+async def revogar_chat(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
+    resultados = await sistemas.revogar_chat(node_input["pedido_id"], node_input["canais"], node_input["email"])
+    return {"sistema": "chat", "resultados": resultados}
+
+
+@node(name="revogar_nuvem", retry_config=RETENTATIVA_NO)
+async def revogar_nuvem(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
+    resultados = await sistemas.revogar_nuvem(node_input["pedido_id"], node_input["email"])
+    return {"sistema": "nuvem", "resultados": resultados}
+
+
+@node(name="concluir_desligamento")
+async def concluir_desligamento(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
+    resumo = _resumir_ramos(node_input)
+    registro.registrar(ctx.session.id, "desligamento_concluido", {"ramos": resumo})
+    return {"concluido": True, "ramos": resumo}
+
+
+# --- Admissão: política e provisionamento -------------------------------------
 
 
 @node(name="aplicar_politica")
@@ -280,7 +340,7 @@ async def aplicar_politica(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
     return {**node_input, "comuns": comuns, "sensiveis": sensiveis}
 
 
-@node(name="provisionar_email")
+@node(name="provisionar_email", retry_config=RETENTATIVA_NO)
 async def provisionar_email(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
     if not node_input["comuns"]["email"]:
         return {"sistema": "email", "resultados": []}
@@ -288,28 +348,28 @@ async def provisionar_email(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
     return {"sistema": "email", "resultados": [resultado]}
 
 
-@node(name="provisionar_github")
+@node(name="provisionar_github", retry_config=RETENTATIVA_NO)
 async def provisionar_github(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
     pid, email = node_input["pedido_id"], node_input["email"]
-    resultados = await _executar_todas(
+    resultados = await sistemas.executar_todas(
         [sistemas.adicionar_time_github(pid, t, email) for t in node_input["comuns"]["times_github"]]
     )
     return {"sistema": "github", "resultados": resultados}
 
 
-@node(name="provisionar_chat")
+@node(name="provisionar_chat", retry_config=RETENTATIVA_NO)
 async def provisionar_chat(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
     pid, email = node_input["pedido_id"], node_input["email"]
-    resultados = await _executar_todas(
+    resultados = await sistemas.executar_todas(
         [sistemas.adicionar_canal_chat(pid, c, email) for c in node_input["comuns"]["canais"]]
     )
     return {"sistema": "chat", "resultados": resultados}
 
 
-@node(name="provisionar_nuvem")
+@node(name="provisionar_nuvem", retry_config=RETENTATIVA_NO)
 async def provisionar_nuvem(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
     pid, email = node_input["pedido_id"], node_input["email"]
-    resultados = await _executar_todas(
+    resultados = await sistemas.executar_todas(
         [sistemas.atribuir_papel_nuvem(pid, p, email) for p in node_input["comuns"]["papeis_nuvem"]]
     )
     return {"sistema": "nuvem", "resultados": resultados}
@@ -361,7 +421,7 @@ async def aprovacao_gestor(ctx, node_input: dict[str, Any]) -> AsyncGenerator[An
     yield {**base, "necessaria": True, "aprovado": aprovado}
 
 
-@node(name="criar_sensiveis")
+@node(name="criar_sensiveis", retry_config=RETENTATIVA_NO)
 async def criar_sensiveis(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
     if not node_input["necessaria"] or not node_input["aprovado"]:
         return {"sistema": "sensiveis", "resultados": [], "aprovado": node_input["aprovado"]}
@@ -369,21 +429,26 @@ async def criar_sensiveis(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
     chamadas = [sistemas.adicionar_time_github(pid, t, email) for t in sens.get("times_github", [])]
     chamadas += [sistemas.adicionar_canal_chat(pid, c, email) for c in sens.get("canais", [])]
     chamadas += [sistemas.atribuir_papel_nuvem(pid, p, email) for p in sens.get("papeis_nuvem", [])]
-    resultados = await _executar_todas(chamadas)
+    resultados = await sistemas.executar_todas(chamadas)
     return {"sistema": "sensiveis", "resultados": resultados, "aprovado": True}
+
+
+def _resumir_ramos(saidas: dict[str, Any]) -> dict[str, list[str]]:
+    return {
+        ramo: [f"{r['sistema']}:{r['recurso']}={r['resultado']}" for r in saida.get("resultados", [])]
+        for ramo, saida in saidas.items()
+    }
 
 
 @node(name="concluir")
 async def concluir(ctx, node_input: dict[str, Any]) -> dict[str, Any]:
-    resumo = {
-        ramo: [f"{r['sistema']}:{r['recurso']}={r['resultado']}" for r in saida.get("resultados", [])]
-        for ramo, saida in node_input.items()
-    }
+    resumo = _resumir_ramos(node_input)
     registro.registrar(ctx.session.id, "provisionamento_concluido", {"ramos": resumo})
     return {"concluido": True, "ramos": resumo}
 
 
 juncao = JoinNode(name="juncao")
+juncao_desligamento = JoinNode(name="juncao_desligamento")
 
 esteira_acessos = Workflow(
     name="esteira_acessos",
@@ -394,7 +459,7 @@ esteira_acessos = Workflow(
             {
                 ROTA_PERGUNTAR: perguntar_rh,
                 ROTA_ADMISSAO: aplicar_politica,
-                ROTA_DESLIGAMENTO: registrar_desligamento,
+                ROTA_DESLIGAMENTO: preparar_revogacao,
             },
         ),
         (perguntar_rh, preparar_extracao),
@@ -407,6 +472,12 @@ esteira_acessos = Workflow(
             (provisionar_email, provisionar_github, provisionar_chat, provisionar_nuvem, criar_sensiveis),
             juncao,
             concluir,
+        ),
+        (preparar_revogacao, (revogar_email, revogar_github, revogar_chat, revogar_nuvem)),
+        (
+            (revogar_email, revogar_github, revogar_chat, revogar_nuvem),
+            juncao_desligamento,
+            concluir_desligamento,
         ),
     ],
 )

@@ -56,6 +56,28 @@ def separar_sensiveis(acessos: dict[str, Any]) -> tuple[dict[str, Any], dict[str
     return comuns, sensiveis
 
 
+def recursos_para_revogacao() -> dict[str, list[str]]:
+    """Garantia 5: todo time do GitHub e todo canal que aparece na política.
+
+    Soma `todos`, todos os blocos de `por_time` e de `por_nivel` e `sensiveis`,
+    não só o time da pessoa: quem mudou de time ou ganhou acesso por fora não
+    fica com sobra. Papéis da nuvem não precisam da lista: a nuvem permite
+    listar as atribuições da pessoa pelo e-mail.
+    """
+    politica = carregar_politica()
+    blocos = [
+        politica.get("todos", {}),
+        *politica.get("por_time", {}).values(),
+        *politica.get("por_nivel", {}).values(),
+        politica.get("sensiveis", {}),
+    ]
+    recursos: dict[str, list[str]] = {"times_github": [], "canais": []}
+    for bloco in blocos:
+        for categoria in recursos:
+            _somar(recursos[categoria], bloco.get(categoria, []))
+    return recursos
+
+
 def listar_sensiveis(sensiveis: dict[str, list[str]]) -> list[dict[str, str]]:
     return [
         {"sistema": SISTEMA_DA_CATEGORIA[categoria], "recurso": recurso}

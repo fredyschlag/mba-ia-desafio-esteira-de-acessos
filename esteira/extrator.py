@@ -9,9 +9,21 @@ Repetição controlada: `_validar_resposta` (after_model_callback) recusa
 resposta vazia ou fora do esquema levantando `ExtracaoInvalida`, e o
 `retry_config` do próprio nó repete a chamada até `TENTATIVAS_EXTRATOR` vezes.
 Cada chamada e cada recusa ficam na trilha.
+
+429 (cota): o Gemini diz quanto esperar (RetryInfo.retryDelay, ~25 s na cota
+por minuto). `_tratar_erro_modelo` (on_model_error_callback, assíncrono:
+google/adk/utils/_callback_pipeline.py:158-161) dorme esse tempo, limitado a
+`ESPERA_MAX_429_S`, e devolve None, então o erro segue para o RetryConfig, que
+só acrescenta 1 s ou 2 s. Se a sugestão passa do teto ou a cota esgotada é a
+diária, levanta `CotaEsgotada`, que não está na lista do RetryConfig: o pedido
+falha na hora em vez de prender a resposta da API por minutos. O cliente
+google-genai não repete sozinho (sem HttpRetryOptions, para na 1ª tentativa:
+google/genai/_api_client.py:677-678), então não há espera dobrada.
 """
 
+import asyncio
 import logging
+import re
 from typing import Any, Literal
 
 from google.adk.agents import LlmAgent
@@ -20,7 +32,13 @@ from google.genai import types
 from pydantic import BaseModel, Field, ValidationError
 
 from esteira import registro
-from esteira.config import ATRASO_INICIAL_EXTRATOR_S, MODELO_ATIVO, TENTATIVAS_EXTRATOR
+from esteira.config import (
+    ATRASO_INICIAL_EXTRATOR_S,
+    ESPERA_MAX_429_S,
+    ESPERA_PADRAO_429_S,
+    MODELO_ATIVO,
+    TENTATIVAS_EXTRATOR,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +47,10 @@ CHAVE_CATALOGO = "catalogo_diretorio"
 
 class ExtracaoInvalida(RuntimeError):
     """O modelo respondeu vazio ou fora do esquema."""
+
+
+class CotaEsgotada(RuntimeError):
+    """429 sem espera viável (cota diária ou espera sugerida acima do teto): não repete."""
 
 
 class PedidoExtraido(BaseModel):
@@ -137,13 +159,59 @@ def _validar_resposta(callback_context, llm_response):
     return None
 
 
-def _registrar_erro_modelo(callback_context, llm_request, error):
-    """on_model_error_callback: deixa o erro (429, 5xx...) na trilha e o propaga para a retentativa."""
-    registro.registrar(
-        callback_context.session.id,
-        "erro_modelo",
-        {"modelo": MODELO_ATIVO, "erro": f"{type(error).__name__}: {str(error)[:300]}"},
-    )
+def _espera_sugerida_429(error: Exception) -> tuple[float | None, bool]:
+    """Lê do erro 429 do Gemini a espera sugerida (s) e se a cota esgotada é diária.
+
+    O corpo do erro (`ClientError.details`) traz `error.details[]` com um
+    `google.rpc.RetryInfo` (`retryDelay: "24s"`) e um `google.rpc.QuotaFailure`
+    cujas `violations[].quotaId` dizem se a cota é por minuto ou por dia. Na
+    falta deles, a mensagem costuma dizer "Please retry in 24.5s".
+    """
+    corpo = getattr(error, "details", None)
+    itens = []
+    if isinstance(corpo, dict):
+        itens = (corpo.get("error") or corpo).get("details") or []
+    espera: float | None = None
+    diaria = False
+    for item in itens if isinstance(itens, list) else []:
+        if not isinstance(item, dict):
+            continue
+        tipo = str(item.get("@type", ""))
+        if tipo.endswith("RetryInfo") and item.get("retryDelay"):
+            achado = re.match(r"([\d.]+)s", str(item["retryDelay"]))
+            if achado:
+                espera = float(achado.group(1))
+        if tipo.endswith("QuotaFailure"):
+            diaria = any("PerDay" in str(v.get("quotaId", "")) for v in item.get("violations", []) if isinstance(v, dict))
+    if espera is None:
+        achado = re.search(r"retry in ([\d.]+)\s*s", str(error), re.IGNORECASE)
+        if achado:
+            espera = float(achado.group(1))
+    return espera, diaria
+
+
+async def _tratar_erro_modelo(callback_context, llm_request, error):
+    """on_model_error_callback: registra o erro e, no 429, espera o que o Gemini pede.
+
+    Devolve None para o erro seguir ao RetryConfig do nó; levanta
+    `CotaEsgotada` quando esperar não adianta (não é repetido).
+    """
+    pedido_id = callback_context.session.id
+    detalhe: dict[str, Any] = {"modelo": MODELO_ATIVO, "erro": f"{type(error).__name__}: {str(error)[:300]}"}
+    if getattr(error, "code", None) == 429:
+        sugerida, diaria = _espera_sugerida_429(error)
+        detalhe.update({"espera_sugerida_s": sugerida, "cota_diaria": diaria})
+        if diaria or (sugerida is not None and sugerida > ESPERA_MAX_429_S):
+            registro.registrar(pedido_id, "erro_modelo", {**detalhe, "decisao": "nao_repetir"})
+            raise CotaEsgotada(
+                f"cota do modelo {MODELO_ATIVO} esgotada"
+                + (" (diária)" if diaria else f" (espera sugerida {sugerida:.0f} s acima do teto {ESPERA_MAX_429_S:.0f} s)")
+            ) from error
+        espera = min(sugerida if sugerida is not None else ESPERA_PADRAO_429_S, ESPERA_MAX_429_S)
+        registro.registrar(pedido_id, "erro_modelo", {**detalhe, "decisao": "repetir", "espera_s": espera})
+        await asyncio.sleep(espera)
+        return None
+    registro.registrar(pedido_id, "erro_modelo", {**detalhe, "decisao": "repetir"})
     return None
 
 
@@ -157,11 +225,12 @@ def criar_agente_extrator(modelo: str = MODELO_ATIVO) -> LlmAgent:
         include_contents="none",
         generate_content_config=types.GenerateContentConfig(temperature=0),
         after_model_callback=_validar_resposta,
-        on_model_error_callback=_registrar_erro_modelo,
+        on_model_error_callback=_tratar_erro_modelo,
         retry_config=RetryConfig(
             max_attempts=TENTATIVAS_EXTRATOR,
             initial_delay=ATRASO_INICIAL_EXTRATOR_S,
-            backoff_factor=4.0,
+            backoff_factor=2.0,
+            max_delay=4.0,
             jitter=0.0,
             exceptions=["ExtracaoInvalida", "ClientError", "ServerError"],
         ),

@@ -114,12 +114,54 @@ def trilha(pedido_id: str) -> list[dict[str, Any]]:
     return [{"horario": l["horario"], "etapa": l["etapa"], "detalhe": json.loads(l["detalhe"])} for l in linhas]
 
 
+def ultima_tentativa(pedido_id: str, chave: str) -> int:
+    """Maior número de tentativa já registrado para um acesso (0 se nenhum).
+
+    Mantém a numeração contínua quando o RetryConfig repete o nó inteiro.
+    """
+    with _conexao() as conexao:
+        linha = conexao.execute(
+            "SELECT MAX(json_extract(detalhe, '$.tentativa')) FROM trilha"
+            " WHERE pedido_id = ? AND etapa = 'chamada_sistema' AND json_extract(detalhe, '$.chave') = ?",
+            (pedido_id, chave),
+        ).fetchone()
+    return int(linha[0] or 0)
+
+
+def houve_resultado_desconhecido(pedido_id: str, chave: str) -> bool:
+    """Alguma tentativa deste acesso terminou em 504/timeout (o efeito pode ter sido gravado)?"""
+    with _conexao() as conexao:
+        linha = conexao.execute(
+            "SELECT 1 FROM trilha WHERE pedido_id = ? AND etapa = 'chamada_sistema'"
+            " AND json_extract(detalhe, '$.chave') = ? AND json_extract(detalhe, '$.resultado') = 'desconhecido'"
+            " LIMIT 1",
+            (pedido_id, chave),
+        ).fetchone()
+    return linha is not None
+
+
+ETAPAS_FINAIS = ("provisionamento_concluido", "desligamento_concluido")
+
+
+def fluxo_concluido(pedido_id: str) -> bool:
+    """O nó final do ramo (admissão ou desligamento) rodou?"""
+    with _conexao() as conexao:
+        linha = conexao.execute(
+            f"SELECT 1 FROM trilha WHERE pedido_id = ? AND etapa IN ({','.join('?' * len(ETAPAS_FINAIS))}) LIMIT 1",
+            (pedido_id, *ETAPAS_FINAIS),
+        ).fetchone()
+    return linha is not None
+
+
 def acessos(pedido_id: str) -> dict[str, list[str]]:
-    """Acessos efetivados, a partir das chamadas aos sistemas registradas na trilha."""
+    """Acessos efetivados (`sistema:recurso`), a partir dos `resultado_acesso` da trilha.
+
+    Cada acesso entra uma vez, por mais tentativas que tenha levado.
+    """
     criados: list[str] = []
     revogados: list[str] = []
     for item in trilha(pedido_id):
-        if item["etapa"] != "chamada_sistema":
+        if item["etapa"] != "resultado_acesso":
             continue
         detalhe = item["detalhe"]
         rotulo = f"{detalhe['sistema']}:{detalhe['recurso']}"
